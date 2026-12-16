@@ -389,3 +389,23 @@ def new_notification_doc(
         "read_at": None,
         "created_at": now_utc(),
     }
+
+
+def new_room_doc(
+    name: str,
+    college_id: ObjectId,
+    created_by: ObjectId,
+    channel_id: Optional[ObjectId] = None,
+    room_type: str = "study",
+    is_active: bool = True,
+) -> dict[str, Any]:
+    """Create a voice/video/study room document (backed by free Jitsi/JWT tokens)."""
+    return {
+        "name": name.strip(),
+        "college_id": college_id,
+        "channel_id": channel_id,
+        "created_by": created_by,
+        "room_type": room_type.strip().lower(),  # "study" | "lecture" | "group"
+        "is_active": is_active,
+        "created_at": now_utc(),
+    }

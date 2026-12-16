@@ -205,14 +205,57 @@ def _post_json(url: str, body: dict[str, Any], headers: dict[str, str]) -> dict[
         return json.loads(resp.read().decode("utf-8"))
 
 
-def call_llm(
+def _offline_context_fallback(
     question: str,
     recent_messages: list[dict[str, Any]],
     file_records: list[dict[str, Any]],
-) -> tuple[str, str]:
-    """Call Gemini or OpenAI using keys from .env; return a fallback reply if no key is set."""
-    prompt = build_llm_prompt(question, recent_messages, file_records)
+) -> str:
+    """Build a helpful local summary from channel context when no LLM API is configured."""
+    keywords = {
+        word.lower()
+        for word in re.findall(r"[A-Za-z0-9]{3,}", question)
+    }
+    matching_msgs = [
+        f"{m.get('sender_name', 'User')}: {m.get('content', '').strip()}"
+        for m in recent_messages
+        if not m.get("is_deleted")
+        and any(kw in m.get("content", "").lower() for kw in keywords)
+    ]
+    lines = [
+        f"[Local Academic Assistant] Summary for: '{question.strip()}'",
+        f"Context checked: {len(recent_messages)} message(s) and {len(file_records)} file(s).",
+    ]
+    if matching_msgs:
+        lines.append("Relevant messages:")
+        lines.extend(f"- {item[:160]}" for item in matching_msgs[-3:])
+    if file_records:
+        file_names = ", ".join(f.get("original_name", "file") for f in file_records[:3])
+        lines.append(f"Shared files: {file_names}")
+    lines.append(
+        "Tip: Set OLLAMA_MODEL (free/local), GEMINI_API_KEY, or GROQ_API_KEY in .env for full AI answers."
+    )
+    return "\n".join(lines)
 
+
+def _run_free_llm_prompt(prompt: str) -> Optional[tuple[str, str]]:
+    """Try free/open-source LLM providers in order; return None if none are configured."""
+    # 1. Local open-source Ollama server (100% free)
+    ollama_model = os.getenv("OLLAMA_MODEL")
+    if ollama_model:
+        ollama_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+        try:
+            data = _post_json(
+                f"{ollama_url}/api/generate",
+                {"model": ollama_model, "prompt": prompt, "stream": False},
+                headers={},
+            )
+            answer = str(data.get("response", "")).strip()
+            if answer:
+                return answer, f"ollama:{ollama_model}"
+        except (urllib.error.URLError, KeyError, ValueError):
+            pass
+
+    # 2. Google Gemini free tier
     gemini_key = os.getenv("GEMINI_API_KEY")
     if gemini_key:
         model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
@@ -231,27 +274,90 @@ def call_llm(
         except (urllib.error.URLError, KeyError, IndexError, ValueError):
             pass
 
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if openai_key:
-        model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    # 3. Groq free tier (open-source Llama / Mixtral models)
+    groq_key = os.getenv("GROQ_API_KEY")
+    if groq_key:
+        model = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
         try:
             data = _post_json(
-                "https://api.openai.com/v1/chat/completions",
+                "https://api.groq.com/openai/v1/chat/completions",
                 {
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
                 },
-                headers={"Authorization": f"Bearer {openai_key}"},
+                headers={"Authorization": f"Bearer {groq_key}"},
             )
             answer = data["choices"][0]["message"]["content"].strip()
-            return answer, f"openai:{model}"
+            return answer, f"groq:{model}"
         except (urllib.error.URLError, KeyError, IndexError, ValueError):
             pass
 
-    # Safe fallback so /ask-ai still works during testing without an API key
-    fallback = (
-        f"[Offline AI Fallback] Question: '{question.strip()}'. "
-        f"Used {len(recent_messages)} message(s) and {len(file_records)} file(s) as context. "
-        f"Add GEMINI_API_KEY or OPENAI_API_KEY in .env for live AI answers."
+    return None
+
+
+def call_llm(
+    question: str,
+    recent_messages: list[dict[str, Any]],
+    file_records: list[dict[str, Any]],
+) -> tuple[str, str]:
+    """Call free/open-source AI (Ollama, Gemini free tier, or Groq free tier) with local fallback."""
+    prompt = build_llm_prompt(question, recent_messages, file_records)
+    live = _run_free_llm_prompt(prompt)
+    if live:
+        return live
+    return _offline_context_fallback(question, recent_messages, file_records), "fallback"
+
+
+def call_ai_task(task_type: str, content: str, extra: str = "") -> tuple[str, str]:
+    """Run a structured student-assistant task (explain, summarize, quiz, project-ideas)."""
+    prompts = {
+        "explain": (
+            "Explain the following academic topic clearly in simple English with a short example.\n\n"
+            f"Topic: {content.strip()}\n{extra}"
+        ),
+        "summarize": (
+            "Summarize the following study notes or messages into clear bullet points.\n\n"
+            f"Text:\n{content.strip()}"
+        ),
+        "quiz": (
+            "Create 3 short multiple-choice practice questions with answers based on this topic.\n\n"
+            f"Topic: {content.strip()}\n{extra}"
+        ),
+        "project-ideas": (
+            "Suggest 3 practical student project ideas using free/open-source tools for this subject.\n\n"
+            f"Subject/Interest: {content.strip()}\n{extra}"
+        ),
+    }
+    prompt = prompts.get(task_type, f"{task_type}: {content.strip()}")
+    live = _run_free_llm_prompt(prompt)
+    if live:
+        return live
+
+    # Free offline fallback so all /assistant/* routes work without API keys
+    cleaned = content.strip()
+    if task_type == "summarize":
+        sentences = [s.strip() for s in re.split(r"[.!?\n]+", cleaned) if s.strip()]
+        bullets = "\n".join(f"- {s[:140]}" for s in sentences[:4]) or f"- {cleaned[:140]}"
+        return f"[Local Summary]\n{bullets}", "fallback"
+    if task_type == "quiz":
+        return (
+            f"[Local Practice Quiz on '{cleaned[:60]}']\n"
+            f"1. What is the core purpose of {cleaned[:40]}? (A) Concept review (B) Implementation (C) Both\n"
+            f"2. Which open-source tool works best with {cleaned[:40]}? (A) Python/MongoDB (B) Paid proprietary only\n"
+            "Set OLLAMA_MODEL, GEMINI_API_KEY, or GROQ_API_KEY in .env for custom AI quizzes.",
+            "fallback",
+        )
+    if task_type == "project-ideas":
+        return (
+            f"[Local Project Ideas for '{cleaned[:60]}']\n"
+            f"1. Open-source {cleaned[:35]} Tracker (FastAPI + MongoDB)\n"
+            f"2. Real-time Study Group Tool for {cleaned[:35]} (WebSockets)\n"
+            f"3. Automated Quiz & Notes Helper for {cleaned[:35]}",
+            "fallback",
+        )
+    return (
+        f"[Local Explanation for '{cleaned[:80]}']\n"
+        f"{cleaned[:80]} is an important concept. Break it into inputs, core rules, and outputs to study it step by step. "
+        "Set OLLAMA_MODEL, GEMINI_API_KEY, or GROQ_API_KEY in .env for full AI explanations.",
+        "fallback",
     )
-    return fallback, "fallback"

@@ -15,7 +15,7 @@ if not MONGO_URI:
     raise ValueError("MONGO_URI is missing. Create a .env file and add MONGO_URI.")
 
 # tz_aware=True keeps all MongoDB dates in UTC so date comparisons do not crash
-client = MongoClient(MONGO_URI, tz_aware=True)
+client = MongoClient(MONGO_URI, tz_aware=True, serverSelectionTimeoutMS=5000)
 db = client[DB_NAME]
 
 
@@ -67,8 +67,13 @@ def init_db() -> None:
     # 5-7. Users, login sessions, and invitations
     db.users.create_index([("email", ASCENDING)], unique=True)
     db.users.create_index([("college_id", ASCENDING), ("role", ASCENDING)])
+    db.users.create_index(
+        [("college_id", ASCENDING), ("department_id", ASCENDING), ("class_id", ASCENDING)]
+    )
     db.sessions.create_index([("token_id", ASCENDING)], unique=True)
     db.sessions.create_index([("user_id", ASCENDING), ("expires_at", DESCENDING)])
+    # Automatically remove expired sessions from MongoDB
+    db.sessions.create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
     db.invitations.create_index([("email", ASCENDING), ("status", ASCENDING)])
     # Stop duplicate pending invites for the same email in the same college
     db.invitations.create_index(
@@ -94,6 +99,9 @@ def init_db() -> None:
     db.group_members.create_index([("user_id", ASCENDING)])
     db.channels.create_index([("group_id", ASCENDING), ("name", ASCENDING)], unique=True)
     db.messages.create_index([("channel_id", ASCENDING), ("created_at", DESCENDING)])
+    db.messages.create_index(
+        [("channel_id", ASCENDING), ("is_deleted", ASCENDING), ("created_at", DESCENDING)]
+    )
     db.messages.create_index([("channel_id", ASCENDING), ("is_pinned", ASCENDING)])
     db.message_reactions.create_index(
         [("message_id", ASCENDING), ("user_id", ASCENDING), ("emoji", ASCENDING)],
@@ -105,11 +113,29 @@ def init_db() -> None:
     db.files.create_index([("college_id", ASCENDING), ("channel_id", ASCENDING)])
     db.files.create_index([("uploaded_by", ASCENDING), ("created_at", DESCENDING)])
     db.announcements.create_index([("college_id", ASCENDING), ("created_at", DESCENDING)])
+    db.announcements.create_index(
+        [
+            ("college_id", ASCENDING),
+            ("department_id", ASCENDING),
+            ("class_id", ASCENDING),
+            ("created_at", DESCENDING),
+        ]
+    )
     db.notifications.create_index(
         [("user_id", ASCENDING), ("is_read", ASCENDING), ("created_at", DESCENDING)]
     )
 
+    # 17. Voice/video/study rooms
+    db.rooms.create_index([("college_id", ASCENDING), ("is_active", ASCENDING), ("created_at", DESCENDING)])
+    db.rooms.create_index([("channel_id", ASCENDING)])
+
+    # Remove unused collections from earlier schema if present
+    existing = set(db.list_collection_names())
+    for unused_col in ("audit_logs", "channel_read_states"):
+        if unused_col in existing:
+            db.drop_collection(unused_col)
+
 
 if __name__ == "__main__":
     init_db()
-    print(f"Connected to MongoDB Atlas and set up all 16 collections in '{DB_NAME}'.")
+    print(f"Connected to MongoDB Atlas and set up all 17 collections in '{DB_NAME}'.")

@@ -95,7 +95,12 @@ def verify_token_and_session(token: str) -> tuple[dict[str, Any], dict[str, Any]
     session = db.sessions.find_one(
         {"token_id": claims.get("jti"), "is_revoked": False}
     )
-    if not session or session["expires_at"] <= now_utc():
+    if not session:
+        raise HTTPException(status_code=401, detail="Session expired or logged out.")
+    expires_at = session["expires_at"]
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= now_utc():
         raise HTTPException(status_code=401, detail="Session expired or logged out.")
 
     user = db.users.find_one({"_id": to_object_id(claims.get("sub"), "user_id")})

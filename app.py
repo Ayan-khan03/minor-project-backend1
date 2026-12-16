@@ -1,8 +1,11 @@
 import json
+import os
 import re
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+import jwt
 import uvicorn
 from bson import ObjectId
 from fastapi import (
@@ -25,6 +28,9 @@ from pymongo.errors import DuplicateKeyError
 
 from auth import (
     ALL_GROUP_PERMISSIONS,
+    JWT_ALGORITHM,
+    JWT_SECRET,
+    VALID_ROLES,
     authorize_action,
     create_access_token,
     get_current_user,
@@ -51,6 +57,7 @@ from models import (
     new_invitation_doc,
     new_message_doc,
     new_message_reaction_doc,
+    new_room_doc,
     new_session_doc,
     new_subject_doc,
     new_user_doc,
@@ -59,7 +66,9 @@ from models import (
     serialize_docs,
 )
 from services import (
+    MAX_FILE_SIZE_BYTES,
     WebSocketRoomManager,
+    call_ai_task,
     call_llm,
     create_notifications_for_users,
     delete_upload_from_disk,
@@ -113,10 +122,12 @@ class DepartmentCreateRequest(BaseModel):
     college_id: str
     name: str = Field(..., min_length=2, max_length=150)
     code: str = Field(..., min_length=2, max_length=20)
+    hod_id: Optional[str] = None
 
 
 class DepartmentUpdateRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=2, max_length=150)
+    hod_id: Optional[str] = None
 
 
 class ClassCreateRequest(BaseModel):
@@ -247,6 +258,11 @@ class AnnouncementCreateRequest(BaseModel):
     class_id: Optional[str] = None
 
 
+class AnnouncementUpdateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=2, max_length=200)
+    body: Optional[str] = Field(default=None, min_length=2, max_length=4000)
+
+
 class MarkReadRequest(BaseModel):
     notification_ids: Optional[list[str]] = None
 
@@ -316,25 +332,79 @@ def _create_default_group_roles(group_id: ObjectId) -> dict[str, ObjectId]:
     }
 
 
+def _delete_channel_files(channel_ids: list[ObjectId]) -> None:
+    """Delete uploaded files from disk and MongoDB for the given channels."""
+    if not channel_ids:
+        return
+    for file_doc in db.files.find({"channel_id": {"$in": channel_ids}}, {"storage_key": 1}):
+        if file_doc.get("storage_key"):
+            delete_upload_from_disk(file_doc["storage_key"])
+    db.files.delete_many({"channel_id": {"$in": channel_ids}})
+
+
 def _delete_channel_cascade(channel_id: ObjectId) -> None:
-    """Remove a channel along with its messages and reactions."""
+    """Remove a channel along with its messages, reactions, and files."""
+    _delete_channel_files([channel_id])
     db.message_reactions.delete_many({"channel_id": channel_id})
     db.messages.delete_many({"channel_id": channel_id})
     db.channels.delete_one({"_id": channel_id})
 
 
 def _delete_group_cascade(group_id: ObjectId) -> None:
-    """Remove a group along with its channels, messages, reactions, roles, and members."""
+    """Remove a group along with its channels, messages, reactions, files, roles, and members."""
     channel_ids = [
         c["_id"] for c in db.channels.find({"group_id": group_id}, {"_id": 1})
     ]
     if channel_ids:
+        _delete_channel_files(channel_ids)
         db.message_reactions.delete_many({"channel_id": {"$in": channel_ids}})
         db.messages.delete_many({"channel_id": {"$in": channel_ids}})
     db.channels.delete_many({"group_id": group_id})
     db.group_members.delete_many({"group_id": group_id})
     db.group_roles.delete_many({"group_id": group_id})
     db.groups.delete_one({"_id": group_id})
+
+
+def _validate_dept_and_class(
+    college_oid: ObjectId,
+    department_id: Optional[str],
+    class_id: Optional[str],
+) -> tuple[Optional[ObjectId], Optional[ObjectId]]:
+    """Verify department and class belong to the college and match each other."""
+    dept_oid = to_object_id(department_id, "department_id")
+    if dept_oid:
+        dept = require_doc(db.departments, dept_oid, "Department")
+        if dept["college_id"] != college_oid:
+            raise HTTPException(
+                status_code=400, detail="Department does not belong to this college."
+            )
+    class_oid = to_object_id(class_id, "class_id")
+    if class_oid:
+        cls = require_doc(db.classes, class_oid, "Class")
+        if cls["college_id"] != college_oid:
+            raise HTTPException(
+                status_code=400, detail="Class does not belong to this college."
+            )
+        if dept_oid and cls["department_id"] != dept_oid:
+            raise HTTPException(
+                status_code=400, detail="Class does not belong to this department."
+            )
+    return dept_oid, class_oid
+
+
+def _validate_hod(college_oid: ObjectId, hod_id: Optional[str]) -> Optional[ObjectId]:
+    """Verify department head is an active teacher or admin in the same college."""
+    hod_oid = to_object_id(hod_id, "hod_id")
+    if not hod_oid:
+        return None
+    hod = require_doc(db.users, hod_oid, "HOD user")
+    if not hod.get("is_active", True):
+        raise HTTPException(status_code=400, detail="HOD user is inactive.")
+    if hod["college_id"] != college_oid:
+        raise HTTPException(status_code=400, detail="HOD belongs to another college.")
+    if hod.get("role") not in {"teacher", "admin"}:
+        raise HTTPException(status_code=400, detail="HOD must be a teacher or admin.")
+    return hod_oid
 
 
 def _persist_and_notify_message(
@@ -390,8 +460,36 @@ def _persist_and_notify_message(
         ref_id=msg_doc["_id"],
     )
     serialized = serialize_doc(msg_doc) or {}
+    sender = db.users.find_one({"_id": sender_id}, {"full_name": 1, "role": 1})
+    serialized["sender"] = (
+        {
+            "id": str(sender["_id"]),
+            "full_name": sender.get("full_name", "User"),
+            "role": sender.get("role", "student"),
+        }
+        if sender
+        else None
+    )
     serialized["event"] = "message_created"
     return serialized
+
+
+def _attach_senders(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach sender name and role onto serialized message dicts in one query."""
+    if not messages:
+        return messages
+    sender_oids = list({ObjectId(m["sender_id"]) for m in messages if m.get("sender_id")})
+    users_by_id = {
+        str(u["_id"]): {
+            "id": str(u["_id"]),
+            "full_name": u.get("full_name", "User"),
+            "role": u.get("role", "student"),
+        }
+        for u in db.users.find({"_id": {"$in": sender_oids}}, {"full_name": 1, "role": 1})
+    }
+    for msg in messages:
+        msg["sender"] = users_by_id.get(msg.get("sender_id", ""))
+    return messages
 
 
 def _attach_reactions(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -497,6 +595,14 @@ def delete_college(
         raise HTTPException(
             status_code=409, detail="Cannot delete college that still has users."
         )
+    if db.departments.count_documents({"college_id": college_oid}) > 0:
+        raise HTTPException(
+            status_code=409, detail="Delete departments in this college first."
+        )
+    if db.groups.count_documents({"college_id": college_oid}) > 0:
+        raise HTTPException(
+            status_code=409, detail="Delete groups in this college first."
+        )
     db.colleges.delete_one({"_id": college_oid})
     return {"detail": "College deleted."}
 
@@ -509,8 +615,9 @@ def create_department(
     college_oid = to_object_id(payload.college_id, "college_id")
     require_doc(db.colleges, college_oid, "College")
     authorize_action(current_user, ["admin"], target_college_id=college_oid)
+    hod_oid = _validate_hod(college_oid, payload.hod_id)  # type: ignore[arg-type]
 
-    doc = new_department_doc(college_oid, payload.name, payload.code)  # type: ignore[arg-type]
+    doc = new_department_doc(college_oid, payload.name, payload.code, hod_id=hod_oid)  # type: ignore[arg-type]
     try:
         doc["_id"] = db.departments.insert_one(doc).inserted_id
     except DuplicateKeyError as exc:
@@ -540,10 +647,13 @@ def update_department(
     dept_oid = to_object_id(department_id, "department_id")
     dept = require_doc(db.departments, dept_oid, "Department")
     authorize_action(current_user, ["admin"], target_college_id=dept["college_id"])
+    updates: dict[str, Any] = {}
     if payload.name is not None:
-        db.departments.update_one(
-            {"_id": dept_oid}, {"$set": {"name": payload.name.strip()}}
-        )
+        updates["name"] = payload.name.strip()
+    if payload.hod_id is not None:
+        updates["hod_id"] = _validate_hod(dept["college_id"], payload.hod_id)
+    if updates:
+        db.departments.update_one({"_id": dept_oid}, {"$set": updates})
     return serialize_doc(db.departments.find_one({"_id": dept_oid})) or {}
 
 
@@ -558,6 +668,10 @@ def delete_department(
     if db.classes.count_documents({"department_id": dept_oid}) > 0:
         raise HTTPException(
             status_code=409, detail="Delete classes in this department first."
+        )
+    if db.users.count_documents({"department_id": dept_oid}) > 0:
+        raise HTTPException(
+            status_code=409, detail="Reassign users in this department first."
         )
     db.departments.delete_one({"_id": dept_oid})
     return {"detail": "Department deleted."}
@@ -631,6 +745,8 @@ def delete_class(
     authorize_action(current_user, ["admin"], target_college_id=cls["college_id"])
     if db.subjects.count_documents({"class_id": class_oid}) > 0:
         raise HTTPException(status_code=409, detail="Delete subjects in this class first.")
+    if db.groups.count_documents({"class_id": class_oid}) > 0:
+        raise HTTPException(status_code=409, detail="Delete groups in this class first.")
     db.classes.delete_one({"_id": class_oid})
     return {"detail": "Class deleted."}
 
@@ -715,24 +831,15 @@ def create_invitation(
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     role = payload.role.strip().lower()
-    if role not in {"student", "teacher", "admin"}:
+    if role not in VALID_ROLES:
         raise HTTPException(status_code=400, detail="Invalid role.")
     allowed_inviters = ["admin"] if role == "admin" else ["admin", "teacher"]
     authorize_action(current_user, allowed_inviters)
 
     college_oid = current_user["college_id"]
-    dept_oid = to_object_id(payload.department_id, "department_id")
-    if dept_oid:
-        dept = require_doc(db.departments, dept_oid, "Department")
-        if dept["college_id"] != college_oid:
-            raise HTTPException(
-                status_code=400, detail="Department belongs to another college."
-            )
-    class_oid = to_object_id(payload.class_id, "class_id")
-    if class_oid:
-        cls = require_doc(db.classes, class_oid, "Class")
-        if cls["college_id"] != college_oid:
-            raise HTTPException(status_code=400, detail="Class belongs to another college.")
+    dept_oid, class_oid = _validate_dept_and_class(
+        college_oid, payload.department_id, payload.class_id
+    )
 
     doc = new_invitation_doc(
         email=normalize_email(payload.email),
@@ -785,25 +892,13 @@ def signup(payload: SignupRequest) -> dict[str, Any]:
     college_oid = to_object_id(payload.college_id, "college_id")
     require_doc(db.colleges, college_oid, "College")
 
-    dept_oid = to_object_id(payload.department_id, "department_id")
-    if dept_oid:
-        dept = require_doc(db.departments, dept_oid, "Department")
-        if dept["college_id"] != college_oid:
-            raise HTTPException(
-                status_code=400, detail="Department does not belong to this college."
-            )
-
-    class_oid = to_object_id(payload.class_id, "class_id")
-    if class_oid:
-        cls = require_doc(db.classes, class_oid, "Class")
-        if cls["college_id"] != college_oid:
-            raise HTTPException(
-                status_code=400, detail="Class does not belong to this college."
-            )
+    dept_oid, class_oid = _validate_dept_and_class(
+        college_oid, payload.department_id, payload.class_id  # type: ignore[arg-type]
+    )
 
     email = normalize_email(payload.email)
     requested_role = payload.role.strip().lower()
-    if requested_role not in {"student", "teacher", "admin"}:
+    if requested_role not in VALID_ROLES:
         raise HTTPException(
             status_code=400, detail="Role must be 'student', 'teacher', or 'admin'."
         )
@@ -811,6 +906,16 @@ def signup(payload: SignupRequest) -> dict[str, Any]:
     pending_invite = db.invitations.find_one(
         {"email": email, "college_id": college_oid, "status": "pending"}
     )
+    if pending_invite:
+        # Enforce the invited role and inherit department/class if not provided
+        if requested_role != pending_invite["role"]:
+            raise HTTPException(
+                status_code=403, detail="Role does not match your invitation."
+            )
+        if not dept_oid:
+            dept_oid = pending_invite.get("department_id")
+        if not class_oid:
+            class_oid = pending_invite.get("class_id")
 
     if requested_role == "admin":
         has_admin = db.users.count_documents({"role": "admin"}) > 0
@@ -921,7 +1026,7 @@ def admin_update_user(
     updates: dict[str, Any] = {"updated_at": now_utc()}
     if payload.role is not None:
         role = payload.role.strip().lower()
-        if role not in {"student", "teacher", "admin"}:
+        if role not in VALID_ROLES:
             raise HTTPException(status_code=400, detail="Invalid role.")
         updates["role"] = role
     if payload.is_active is not None:
@@ -930,20 +1035,24 @@ def admin_update_user(
             db.sessions.update_many(
                 {"user_id": target_oid}, {"$set": {"is_revoked": True}}
             )
-    if payload.department_id is not None:
-        dept_oid = to_object_id(payload.department_id, "department_id")
-        if dept_oid:
-            dept = require_doc(db.departments, dept_oid, "Department")
-            if dept["college_id"] != target["college_id"]:
-                raise HTTPException(status_code=400, detail="Department college mismatch.")
-        updates["department_id"] = dept_oid
-    if payload.class_id is not None:
-        class_oid = to_object_id(payload.class_id, "class_id")
-        if class_oid:
-            cls = require_doc(db.classes, class_oid, "Class")
-            if cls["college_id"] != target["college_id"]:
-                raise HTTPException(status_code=400, detail="Class college mismatch.")
-        updates["class_id"] = class_oid
+    if payload.department_id is not None or payload.class_id is not None:
+        next_dept = (
+            payload.department_id
+            if payload.department_id is not None
+            else (str(target["department_id"]) if target.get("department_id") else None)
+        )
+        next_class = (
+            payload.class_id
+            if payload.class_id is not None
+            else (str(target["class_id"]) if target.get("class_id") else None)
+        )
+        dept_oid, class_oid = _validate_dept_and_class(
+            target["college_id"], next_dept, next_class
+        )
+        if payload.department_id is not None:
+            updates["department_id"] = dept_oid
+        if payload.class_id is not None:
+            updates["class_id"] = class_oid
 
     db.users.update_one({"_id": target_oid}, {"$set": updates})
     return (
@@ -982,12 +1091,23 @@ def create_group(
         subj = require_doc(db.subjects, subject_oid, "Subject")
         if subj["college_id"] != college_oid:
             raise HTTPException(status_code=400, detail="Subject belongs to another college.")
+        if class_oid and subj["class_id"] != class_oid:
+            raise HTTPException(status_code=400, detail="Subject does not belong to this class.")
 
+    requested_oids = [
+        oid
+        for raw_id in payload.member_ids
+        if (oid := to_object_id(raw_id, "member_id")) is not None
+    ]
     member_oids: set[ObjectId] = {current_user["_id"]}
-    for raw_id in payload.member_ids:
-        member_oid = to_object_id(raw_id, "member_id")
-        if member_oid:
-            member_doc = require_doc(db.users, member_oid, "Member")
+    if requested_oids:
+        found_users = {
+            u["_id"]: u for u in db.users.find({"_id": {"$in": list(set(requested_oids))}})
+        }
+        for member_oid in requested_oids:
+            member_doc = found_users.get(member_oid)
+            if not member_doc:
+                raise HTTPException(status_code=404, detail="Member not found.")
             if not member_doc.get("is_active", True):
                 raise HTTPException(status_code=400, detail="Cannot add an inactive user.")
             if member_doc["college_id"] != college_oid:
@@ -1092,7 +1212,57 @@ def list_my_groups(
     group_ids = [m["group_id"] for m in memberships]
     if not group_ids:
         return []
-    return serialize_docs(db.groups.find({"_id": {"$in": group_ids}}).sort("updated_at", -1))
+    groups = list(db.groups.find({"_id": {"$in": group_ids}}).sort("updated_at", -1))
+    direct_ids = [g["_id"] for g in groups if g.get("type") == "direct"]
+    other_name_by_group: dict[ObjectId, str] = {}
+    if direct_ids:
+        # Resolve the other participant's name so each user sees the partner's name
+        other_members = list(
+            db.group_members.find(
+                {"group_id": {"$in": direct_ids}, "user_id": {"$ne": current_user["_id"]}}
+            )
+        )
+        other_uids = [m["user_id"] for m in other_members]
+        users_by_id = {
+            u["_id"]: u.get("full_name", "Direct Chat")
+            for u in db.users.find({"_id": {"$in": other_uids}}, {"full_name": 1})
+        }
+        for m in other_members:
+            if m["user_id"] in users_by_id:
+                other_name_by_group[m["group_id"]] = users_by_id[m["user_id"]]
+
+    result = serialize_docs(groups)
+    for item, raw in zip(result, groups):
+        if raw.get("type") == "direct" and raw["_id"] in other_name_by_group:
+            item["name"] = other_name_by_group[raw["_id"]]
+    return result
+
+
+@app.get("/groups/{group_id}")
+def get_group_detail(
+    group_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    group = _require_group_access(group_id, current_user)
+    item = serialize_doc(group) or {}
+    if group.get("type") == "direct":
+        other = db.group_members.find_one(
+            {"group_id": group["_id"], "user_id": {"$ne": current_user["_id"]}}
+        )
+        if other:
+            partner = db.users.find_one({"_id": other["user_id"]}, {"full_name": 1})
+            if partner:
+                item["name"] = partner.get("full_name", item.get("name"))
+    channels = serialize_docs(
+        db.channels.find({"group_id": group["_id"]}).sort("created_at", 1)
+    )
+    member_count = db.group_members.count_documents({"group_id": group["_id"]})
+    return {
+        "group": item,
+        "channels": channels,
+        "member_count": member_count,
+        "my_permissions": get_member_permissions(group["_id"], current_user),
+    }
 
 
 @app.patch("/groups/{group_id}")
@@ -1102,6 +1272,8 @@ def update_group(
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     group = _require_group_access(group_id, current_user)
+    if group.get("type") == "direct":
+        raise HTTPException(status_code=400, detail="Cannot rename a direct chat.")
     require_group_permission(group["_id"], current_user, "manage_channels")
     db.groups.update_one(
         {"_id": group["_id"]},
@@ -1278,26 +1450,46 @@ def add_group_members(
     default_role = db.group_roles.find_one({"group_id": group["_id"], "is_default": True})
     default_role_ids = [default_role["_id"]] if default_role else []
 
-    added = 0
-    for raw_id in payload.member_ids:
-        uid = to_object_id(raw_id, "member_id")
-        if not uid:
-            continue
-        user_doc = require_doc(db.users, uid, "User")
+    candidate_oids = list(
+        {
+            uid
+            for raw_id in payload.member_ids
+            if (uid := to_object_id(raw_id, "member_id")) is not None
+        }
+    )
+    if not candidate_oids:
+        return {"added": 0}
+
+    users_by_id = {u["_id"]: u for u in db.users.find({"_id": {"$in": candidate_oids}})}
+    existing_uids = {
+        m["user_id"]
+        for m in db.group_members.find(
+            {"group_id": group["_id"], "user_id": {"$in": candidate_oids}},
+            {"user_id": 1},
+        )
+    }
+
+    to_insert: list[dict[str, Any]] = []
+    for uid in candidate_oids:
+        user_doc = users_by_id.get(uid)
+        if not user_doc:
+            raise HTTPException(status_code=404, detail="User not found.")
         if not user_doc.get("is_active", True):
             raise HTTPException(status_code=400, detail="Cannot add an inactive user.")
         if user_doc["college_id"] != group["college_id"]:
             raise HTTPException(
                 status_code=403, detail="Cannot add members from another college."
             )
-        if not db.group_members.find_one({"group_id": group["_id"], "user_id": uid}):
-            db.group_members.insert_one(
+        if uid not in existing_uids:
+            to_insert.append(
                 new_group_member_doc(
                     group["_id"], uid, role="member", role_ids=default_role_ids
                 )
             )
-            added += 1
-    return {"added": added}
+
+    if to_insert:
+        db.group_members.insert_many(to_insert)
+    return {"added": len(to_insert)}
 
 
 @app.patch("/groups/{group_id}/members/{user_id}/roles")
@@ -1308,6 +1500,8 @@ def assign_member_roles(
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     group = _require_group_access(group_id, current_user)
+    if group.get("type") == "direct":
+        raise HTTPException(status_code=400, detail="Direct chats do not use roles.")
     require_group_permission(group["_id"], current_user, "manage_roles")
 
     target_uid = to_object_id(user_id, "user_id")
@@ -1330,6 +1524,15 @@ def assign_member_roles(
 
     role_names = {r["name"] for r in valid_roles}
     tier = "owner" if "Owner" in role_names else ("moderator" if "Moderator" in role_names else "member")
+    if member.get("role") == "owner" and tier != "owner":
+        owner_count = db.group_members.count_documents(
+            {"group_id": group["_id"], "role": "owner"}
+        )
+        if owner_count <= 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot remove Owner role from the last owner.",
+            )
     db.group_members.update_one(
         {"_id": member["_id"]},
         {"$set": {"role_ids": list(set(role_oids)), "role": tier}},
@@ -1376,6 +1579,8 @@ def create_channel(
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     group = _require_group_access(group_id, current_user)
+    if group.get("type") == "direct":
+        raise HTTPException(status_code=400, detail="Cannot add channels to a direct chat.")
     require_group_permission(group["_id"], current_user, "manage_channels")
 
     if payload.channel_type not in {"text", "announcements", "resources"}:
@@ -1496,17 +1701,22 @@ async def send_message(
 def get_channel_messages(
     channel_id: str,
     limit: int = Query(default=50, ge=1, le=200),
+    before: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None),
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> list[dict[str, Any]]:
     channel, _ = _require_channel_access(channel_id, current_user)
     query: dict[str, Any] = {"channel_id": channel["_id"], "is_deleted": {"$ne": True}}
+    if before:
+        before_oid = to_object_id(before, "before")
+        if before_oid:
+            query["_id"] = {"$lt": before_oid}
     if q and q.strip():
         query["content"] = {"$regex": re.escape(q.strip()), "$options": "i"}
 
     docs = list(db.messages.find(query).sort("created_at", -1).limit(limit))
     docs.reverse()
-    return _attach_reactions(serialize_docs(docs))
+    return _attach_reactions(_attach_senders(serialize_docs(docs)))
 
 
 @app.get("/channels/{channel_id}/pins")
@@ -1518,7 +1728,7 @@ def list_pinned_messages(
     docs = db.messages.find(
         {"channel_id": channel["_id"], "is_pinned": True, "is_deleted": {"$ne": True}}
     ).sort("created_at", -1)
-    return _attach_reactions(serialize_docs(docs))
+    return _attach_reactions(_attach_senders(serialize_docs(docs)))
 
 
 @app.patch("/messages/{message_id}")
@@ -1544,6 +1754,11 @@ async def edit_message(
         {"_id": msg_oid},
         {"$set": {"content": cleaned, "is_edited": True, "edited_at": now_utc()}},
     )
+    # Keep group last_message preview in sync if this was the latest message
+    db.groups.update_one(
+        {"_id": channel["group_id"], "last_message.message_id": msg_oid},
+        {"$set": {"last_message.preview_text": cleaned[:120]}},
+    )
     updated = serialize_doc(db.messages.find_one({"_id": msg_oid})) or {}
     updated["event"] = "message_updated"
     await rooms.broadcast(str(channel["_id"]), updated)
@@ -1559,6 +1774,8 @@ async def delete_message(
     msg = require_doc(db.messages, msg_oid, "Message")
     channel, group = _require_channel_access(str(msg["channel_id"]), current_user)
 
+    if msg.get("is_deleted"):
+        raise HTTPException(status_code=400, detail="Message is already deleted.")
     if msg["sender_id"] != current_user["_id"]:
         require_group_permission(group["_id"], current_user, "delete_messages")
 
@@ -1569,8 +1786,13 @@ async def delete_message(
                 "is_deleted": True,
                 "deleted_at": now_utc(),
                 "content": "[Message deleted]",
+                "is_pinned": False,
             }
         },
+    )
+    db.groups.update_one(
+        {"_id": channel["group_id"], "last_message.message_id": msg_oid},
+        {"$set": {"last_message.preview_text": "[Message deleted]"}},
     )
     event = {
         "event": "message_deleted",
@@ -1588,6 +1810,8 @@ async def toggle_pin_message(
 ) -> dict[str, Any]:
     msg_oid = to_object_id(message_id, "message_id")
     msg = require_doc(db.messages, msg_oid, "Message")
+    if msg.get("is_deleted"):
+        raise HTTPException(status_code=400, detail="Cannot pin a deleted message.")
     channel, group = _require_channel_access(str(msg["channel_id"]), current_user)
     require_group_permission(group["_id"], current_user, "pin_messages")
 
@@ -1611,6 +1835,8 @@ async def toggle_reaction(
 ) -> dict[str, Any]:
     msg_oid = to_object_id(message_id, "message_id")
     msg = require_doc(db.messages, msg_oid, "Message")
+    if msg.get("is_deleted"):
+        raise HTTPException(status_code=400, detail="Cannot react to a deleted message.")
     channel, _ = _require_channel_access(str(msg["channel_id"]), current_user)
 
     emoji = payload.emoji.strip()
@@ -1624,10 +1850,13 @@ async def toggle_reaction(
         db.message_reactions.delete_one({"_id": existing["_id"]})
         action = "removed"
     else:
-        db.message_reactions.insert_one(
-            new_message_reaction_doc(msg_oid, channel["_id"], current_user["_id"], emoji)
-        )
-        action = "added"
+        try:
+            db.message_reactions.insert_one(
+                new_message_reaction_doc(msg_oid, channel["_id"], current_user["_id"], emoji)
+            )
+            action = "added"
+        except DuplicateKeyError:
+            action = "added"
 
     event = {
         "event": "reaction_updated",
@@ -1647,7 +1876,7 @@ async def websocket_channel(
 ) -> None:
     try:
         user, _ = verify_token_and_session(token)
-        channel, group = _require_channel_access(channel_id, user)
+        _require_channel_access(channel_id, user)
     except HTTPException:
         await websocket.close(code=1008)
         return
@@ -1658,29 +1887,42 @@ async def websocket_channel(
     try:
         while True:
             raw_text = await websocket.receive_text()
-            if channel.get("is_readonly"):
-                perms = get_member_permissions(group["_id"], user)
+            # Re-check channel and membership on each message so permission changes take effect live
+            try:
+                fresh_channel, fresh_group = _require_channel_access(channel_id, user)
+            except HTTPException as exc:
+                await websocket.send_json({"event": "error", "detail": exc.detail})
+                break
+
+            if fresh_channel.get("is_readonly"):
+                perms = get_member_permissions(fresh_group["_id"], user)
                 if not perms.get("post_in_readonly", False):
                     await websocket.send_json(
                         {"event": "error", "detail": "This channel is read-only."}
                     )
                     continue
 
+            reply_oid: Optional[ObjectId] = None
             try:
                 parsed = json.loads(raw_text)
-                content = (
-                    str(parsed.get("content", "")).strip()
-                    if isinstance(parsed, dict)
-                    else str(parsed).strip()
-                )
-            except ValueError:
+                if isinstance(parsed, dict):
+                    content = str(parsed.get("content", "")).strip()
+                    if parsed.get("reply_to_id"):
+                        reply_oid = to_object_id(str(parsed["reply_to_id"]), "reply_to_id")
+                else:
+                    content = str(parsed).strip()
+            except (ValueError, HTTPException):
                 content = raw_text.strip()
 
             if content:
-                event = _persist_and_notify_message(channel, user["_id"], content)
+                event = _persist_and_notify_message(
+                    fresh_channel, user["_id"], content, reply_to_id=reply_oid
+                )
                 event["reactions"] = []
                 await rooms.broadcast(channel_id, event)
     except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
         rooms.disconnect(channel_id, conn_id)
 
 
@@ -1714,7 +1956,17 @@ async def upload_file(
                 status_code=403, detail="Subject does not belong to your college."
             )
 
-    data = await file.read()
+    # Read in chunks up to 25 MB + 1 byte so huge uploads do not fill memory
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while chunk := await file.read(1024 * 1024):
+        total_bytes += len(chunk)
+        if total_bytes > MAX_FILE_SIZE_BYTES:
+            raise HTTPException(
+                status_code=400, detail="File size must be between 1 byte and 25 MB."
+            )
+        chunks.append(chunk)
+    data = b"".join(chunks)
     valid, ext, err = validate_upload(
         file.filename or "", file.content_type or "", len(data)
     )
@@ -1830,16 +2082,9 @@ def create_announcement(
     college_oid = current_user["college_id"]
     authorize_action(current_user, ["admin", "teacher"], target_college_id=college_oid)
 
-    dept_oid = to_object_id(payload.department_id, "department_id")
-    if dept_oid:
-        dept = require_doc(db.departments, dept_oid, "Department")
-        if dept["college_id"] != college_oid:
-            raise HTTPException(status_code=400, detail="Department belongs to another college.")
-    class_oid = to_object_id(payload.class_id, "class_id")
-    if class_oid:
-        cls = require_doc(db.classes, class_oid, "Class")
-        if cls["college_id"] != college_oid:
-            raise HTTPException(status_code=400, detail="Class belongs to another college.")
+    dept_oid, class_oid = _validate_dept_and_class(
+        college_oid, payload.department_id, payload.class_id
+    )
 
     doc = new_announcement_doc(
         title=payload.title,
@@ -1852,6 +2097,8 @@ def create_announcement(
     doc["_id"] = db.announcements.insert_one(doc).inserted_id
 
     user_filter: dict[str, Any] = {"college_id": college_oid, "is_active": True}
+    if dept_oid:
+        user_filter["department_id"] = dept_oid
     if class_oid:
         user_filter["class_id"] = class_oid
     recipient_ids = [
@@ -1873,12 +2120,40 @@ def create_announcement(
 
 @app.get("/announcements")
 def list_announcements(
+    department_id: Optional[str] = Query(default=None),
+    class_id: Optional[str] = Query(default=None),
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> list[dict[str, Any]]:
-    docs = db.announcements.find({"college_id": current_user["college_id"]}).sort(
-        "created_at", -1
-    )
+    query: dict[str, Any] = {"college_id": current_user["college_id"]}
+    if department_id:
+        query["department_id"] = to_object_id(department_id, "department_id")
+    if class_id:
+        query["class_id"] = to_object_id(class_id, "class_id")
+    docs = db.announcements.find(query).sort("created_at", -1)
     return serialize_docs(docs)
+
+
+@app.patch("/announcements/{announcement_id}")
+def update_announcement(
+    announcement_id: str,
+    payload: AnnouncementUpdateRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    ann_oid = to_object_id(announcement_id, "announcement_id")
+    ann = require_doc(db.announcements, ann_oid, "Announcement")
+    authorize_action(
+        current_user, ["admin", "teacher"], target_college_id=ann["college_id"]
+    )
+    if ann["author_id"] != current_user["_id"] and current_user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Only author or admin can edit.")
+    updates: dict[str, Any] = {}
+    if payload.title is not None:
+        updates["title"] = payload.title.strip()
+    if payload.body is not None:
+        updates["body"] = payload.body.strip()
+    if updates:
+        db.announcements.update_one({"_id": ann_oid}, {"$set": updates})
+    return serialize_doc(db.announcements.find_one({"_id": ann_oid})) or {}
 
 
 @app.delete("/announcements/{announcement_id}")
@@ -1900,12 +2175,13 @@ def delete_announcement(
 @app.get("/notifications")
 def list_notifications(
     unread_only: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> list[dict[str, Any]]:
     query: dict[str, Any] = {"user_id": current_user["_id"]}
     if unread_only:
         query["is_read"] = False
-    return serialize_docs(db.notifications.find(query).sort("created_at", -1).limit(50))
+    return serialize_docs(db.notifications.find(query).sort("created_at", -1).limit(limit))
 
 
 @app.get("/notifications/unread-count")
@@ -1986,6 +2262,262 @@ async def ask_channel_ai(
         "provider": provider_mode,
         "saved_message": saved_message,
     }
+
+
+# --- 7. Baseline Endpoints (#5 Messages through #10 AI, reusing existing logic) ---
+
+
+class ConversationCreateRequest(BaseModel):
+    type: str = "direct"  # "direct" | "group"
+    recipient_id: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    member_ids: list[str] = Field(default_factory=list)
+
+
+class ConversationMessageRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=4000)
+    reply_to_id: Optional[str] = None
+
+
+class RoomCreateRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=100)
+    room_type: str = "study"  # "study" | "lecture" | "group"
+    channel_id: Optional[str] = None
+
+
+class AssistantTopicRequest(BaseModel):
+    topic: str = Field(..., min_length=2, max_length=1000)
+    extra: str = Field(default="", max_length=2000)
+
+
+class AssistantSummarizeRequest(BaseModel):
+    text: str = Field(..., min_length=10, max_length=8000)
+
+
+@app.get("/conversations")
+def list_conversations(
+    limit: int = Query(default=30, ge=1, le=100),
+    skip: int = Query(default=0, ge=0),
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> list[dict[str, Any]]:
+    return list_my_groups(current_user)[skip : skip + limit]
+
+
+@app.post("/conversations", status_code=201)
+def create_conversation(
+    payload: ConversationCreateRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    conv_type = payload.type.strip().lower()
+    if conv_type == "direct":
+        if not payload.recipient_id:
+            raise HTTPException(status_code=422, detail="recipient_id is required.")
+        return get_or_create_direct_chat(
+            DirectChatRequest(recipient_id=payload.recipient_id), current_user
+        )["group"]
+    if conv_type == "group":
+        if not payload.name:
+            raise HTTPException(status_code=422, detail="name is required.")
+        return create_group(
+            GroupCreateRequest(
+                name=payload.name, group_type="group", member_ids=payload.member_ids
+            ),
+            current_user,
+        )["group"]
+    raise HTTPException(status_code=422, detail="type must be 'direct' or 'group'.")
+
+
+def _primary_channel_id(conversation_id: str, user: dict[str, Any]) -> str:
+    group = _require_group_access(conversation_id, user)
+    channel = db.channels.find_one({"group_id": group["_id"]})
+    if not channel:
+        raise HTTPException(status_code=404, detail="Conversation channel not found.")
+    return str(channel["_id"])
+
+
+@app.get("/conversations/{conversation_id}/messages")
+def get_conversation_messages(
+    conversation_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    before: Optional[str] = Query(default=None),
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> list[dict[str, Any]]:
+    ch_id = _primary_channel_id(conversation_id, current_user)
+    return get_channel_messages(ch_id, limit=limit, before=before, q=None, current_user=current_user)
+
+
+@app.post("/conversations/{conversation_id}/messages", status_code=201)
+async def post_conversation_message(
+    conversation_id: str,
+    payload: ConversationMessageRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    ch_id = _primary_channel_id(conversation_id, current_user)
+    return await send_message(
+        MessageCreateRequest(
+            channel_id=ch_id, content=payload.content, reply_to_id=payload.reply_to_id
+        ),
+        current_user,
+    )
+
+
+@app.post("/files", status_code=201)
+async def create_file_endpoint(
+    file: UploadFile = File(...),
+    channel_id: Optional[str] = Form(default=None),
+    subject_id: Optional[str] = Form(default=None),
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    return await upload_file(file=file, channel_id=channel_id, subject_id=subject_id, current_user=current_user)
+
+
+@app.get("/files/{file_id}")
+def get_file_endpoint(
+    file_id: str,
+    download: bool = Query(default=False),
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> Any:
+    if download:
+        return download_file(file_id=file_id, current_user=current_user)
+    file_oid = to_object_id(file_id, "file_id")
+    file_doc = require_doc(db.files, file_oid, "File")
+    if file_doc.get("channel_id"):
+        _require_channel_access(str(file_doc["channel_id"]), current_user)
+    else:
+        authorize_action(
+            current_user, ["admin", "teacher", "student"], target_college_id=file_doc["college_id"]
+        )
+    return serialize_doc(file_doc) or {}
+
+
+@app.patch("/notifications/{notification_id}/read")
+def mark_single_notification_read(
+    notification_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    notif_oid = to_object_id(notification_id, "notification_id")
+    notif = require_doc(db.notifications, notif_oid, "Notification")
+    if notif["user_id"] != current_user["_id"]:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    mark_notifications_read(db, current_user["_id"], [notif_oid])  # type: ignore[list-item]
+    return serialize_doc(db.notifications.find_one({"_id": notif_oid})) or {}
+
+
+@app.get("/rooms")
+def list_rooms(
+    limit: int = Query(default=30, ge=1, le=100),
+    skip: int = Query(default=0, ge=0),
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> list[dict[str, Any]]:
+    docs = (
+        db.rooms.find({"college_id": current_user["college_id"], "is_active": True})
+        .sort("created_at", -1)
+        .skip(skip)
+        .limit(limit)
+    )
+    return serialize_docs(docs)
+
+
+@app.post("/rooms", status_code=201)
+def create_room(
+    payload: RoomCreateRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    room_type = payload.room_type.strip().lower()
+    if room_type not in {"study", "lecture", "group"}:
+        raise HTTPException(status_code=422, detail="room_type must be 'study', 'lecture', or 'group'.")
+    channel_oid = to_object_id(payload.channel_id, "channel_id")
+    if channel_oid:
+        _require_channel_access(str(channel_oid), current_user)
+    room_doc = new_room_doc(
+        name=payload.name,
+        college_id=current_user["college_id"],
+        created_by=current_user["_id"],
+        channel_id=channel_oid,
+        room_type=room_type,
+    )
+    room_doc["_id"] = db.rooms.insert_one(room_doc).inserted_id
+    return serialize_doc(room_doc) or {}
+
+
+@app.post("/rooms/{room_id}/join-token")
+def issue_room_join_token(
+    room_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    room_oid = to_object_id(room_id, "room_id")
+    room = require_doc(db.rooms, room_oid, "Room")
+    if not room.get("is_active", True):
+        raise HTTPException(status_code=400, detail="Room is closed.")
+    if room.get("channel_id"):
+        _require_channel_access(str(room["channel_id"]), current_user)
+    else:
+        authorize_action(current_user, ["admin", "teacher", "student"], target_college_id=room["college_id"])
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(hours=2)
+    jitsi_base = os.getenv("JITSI_BASE_URL", "https://meet.jit.si").rstrip("/")
+    room_slug = f"campus-{room['college_id']}-{room['_id']}"
+    token = jwt.encode(
+        {
+            "sub": str(current_user["_id"]),
+            "name": current_user.get("full_name", "User"),
+            "role": current_user.get("role", "student"),
+            "room": room_slug,
+            "iat": int(now.timestamp()),
+            "exp": int(expires_at.timestamp()),
+        },
+        JWT_SECRET,
+        algorithm=JWT_ALGORITHM,
+    )
+    return {
+        "room_id": str(room["_id"]),
+        "room_slug": room_slug,
+        "provider": "jitsi-open-source",
+        "join_url": f"{jitsi_base}/{room_slug}",
+        "join_token": token,
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+@app.post("/assistant/explain")
+def assistant_explain(
+    payload: AssistantTopicRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    authorize_action(current_user, ["admin", "teacher", "student"])
+    answer, provider = call_ai_task("explain", payload.topic, payload.extra)
+    return {"task": "explain", "answer": answer, "provider": provider}
+
+
+@app.post("/assistant/summarize")
+def assistant_summarize(
+    payload: AssistantSummarizeRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    authorize_action(current_user, ["admin", "teacher", "student"])
+    answer, provider = call_ai_task("summarize", payload.text)
+    return {"task": "summarize", "answer": answer, "provider": provider}
+
+
+@app.post("/assistant/quiz")
+def assistant_quiz(
+    payload: AssistantTopicRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    authorize_action(current_user, ["admin", "teacher", "student"])
+    answer, provider = call_ai_task("quiz", payload.topic, payload.extra)
+    return {"task": "quiz", "answer": answer, "provider": provider}
+
+
+@app.post("/assistant/project-ideas")
+def assistant_project_ideas(
+    payload: AssistantTopicRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    authorize_action(current_user, ["admin", "teacher", "student"])
+    answer, provider = call_ai_task("project-ideas", payload.topic, payload.extra)
+    return {"task": "project-ideas", "answer": answer, "provider": provider}
 
 
 if __name__ == "__main__":
